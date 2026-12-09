@@ -32,6 +32,11 @@ use tokio_stream::wrappers::IntervalStream;
 /// `x-chunks`). Headers suit a translating gateway that rewrites the path and
 /// so drops the query; a header wins over the query string.
 ///
+/// Two fault knobs exercise a gateway's timeout and stall handling:
+/// `x-header-delay-ms` holds the response headers back (a model that takes
+/// minutes to its first byte), and `x-stall-after` + `x-stall-ms` freeze the
+/// stream mid-flight after that many events, then resume.
+///
 /// The defaults reproduce the original endpoints exactly: no prefill delay,
 /// one event per second, and a stream that runs until the client disconnects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +47,12 @@ struct StreamParams {
     interval_ms: u64,
     /// Number of events to emit; `None` streams indefinitely.
     chunks: Option<u64>,
+    /// Delay before the response headers are sent at all.
+    header_delay_ms: u64,
+    /// Freeze the stream after this many events; `None` never stalls.
+    stall_after: Option<u64>,
+    /// How long the mid-stream stall lasts, in ms.
+    stall_ms: u64,
 }
 
 impl Default for StreamParams {
@@ -50,6 +61,9 @@ impl Default for StreamParams {
             ttft_ms: 0,
             interval_ms: 1000,
             chunks: None,
+            header_delay_ms: 0,
+            stall_after: None,
+            stall_ms: 0,
         }
     }
 }
@@ -74,6 +88,9 @@ impl StreamParams {
                 .unwrap_or(defaults.interval_ms)
                 .max(1),
             chunks: get(&["chunks"]),
+            header_delay_ms: defaults.header_delay_ms,
+            stall_after: defaults.stall_after,
+            stall_ms: defaults.stall_ms,
         }
     }
 
@@ -87,6 +104,9 @@ impl StreamParams {
             ttft_ms: read("x-ttft-ms").unwrap_or(self.ttft_ms),
             interval_ms: read("x-interval-ms").map_or(self.interval_ms, |ms| ms.max(1)),
             chunks: read("x-chunks").or(self.chunks),
+            header_delay_ms: read("x-header-delay-ms").unwrap_or(self.header_delay_ms),
+            stall_after: read("x-stall-after").or(self.stall_after),
+            stall_ms: read("x-stall-ms").unwrap_or(self.stall_ms),
         }
     }
 
@@ -120,6 +140,33 @@ where
         "no-cache".parse().expect("valid header value"),
     );
     resp
+}
+
+/// Freeze a stream mid-flight: after `stall_after` items, nothing flows for
+/// `stall_ms`, then the stream resumes. A gateway under test must keep the
+/// connection and preserve the remaining events across the stall.
+fn stall_after<S>(
+    events: S,
+    stall_after: u64,
+    stall_ms: u64,
+) -> std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + Sync + 'static>,
+>
+where
+    S: futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + Sync + 'static,
+{
+    use futures_util::StreamExt as _;
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    Box::pin(events.then(move |item| {
+        let seen = std::sync::Arc::clone(&seen);
+        let n = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async move {
+            if n == stall_after {
+                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+            }
+            item
+        }
+    }))
 }
 
 /// One OpenAI-style `chat.completion.chunk` frame. The extra top-level `seq`
@@ -281,12 +328,21 @@ async fn echo(
         // via [`StreamParams`].
         (&Method::GET, "/sse") => {
             let params = StreamParams::from_query(req.uri().query()).with_headers(req.headers());
+            tokio::time::sleep(Duration::from_millis(params.header_delay_ms)).await;
             let mut seq: u64 = 0;
             let events = IntervalStream::new(params.interval()).map(move |_| {
                 let event = format!("id: {seq}\nevent: message\ndata: {{\"seq\":{seq}}}\n\n");
                 seq += 1;
                 Ok::<_, Infallible>(Frame::data(Bytes::from(event)))
             });
+            let events: std::pin::Pin<
+                Box<
+                    dyn futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + Sync,
+                >,
+            > = match params.stall_after {
+                Some(after) => stall_after(events, after, params.stall_ms),
+                None => Box::pin(events),
+            };
 
             Ok(match params.chunks {
                 Some(n) => sse_response(events.take(n as usize)),
@@ -307,6 +363,7 @@ async fn echo(
             let id = format!("chatcmpl-{}", unix_nanos());
             let created = unix_secs();
             if !extract_stream(&body) {
+                tokio::time::sleep(Duration::from_millis(params.header_delay_ms)).await;
                 let chunks = params.chunks.unwrap_or(1);
                 return Ok(Response::new(
                     Full::new(Bytes::from(chat_completion_json(
@@ -316,6 +373,7 @@ async fn echo(
                     .boxed(),
                 ));
             }
+            tokio::time::sleep(Duration::from_millis(params.header_delay_ms)).await;
             let mut seq: u64 = 0;
             let finish = Bytes::from(chat_finish_chunk_json(&id, &model, created));
             let done = Bytes::from_static(b"data: [DONE]\n\n");
@@ -324,6 +382,14 @@ async fn echo(
                 seq += 1;
                 Ok::<_, Infallible>(Frame::data(Bytes::from(chunk)))
             });
+            let deltas: std::pin::Pin<
+                Box<
+                    dyn futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + Sync,
+                >,
+            > = match params.stall_after {
+                Some(after) => stall_after(deltas, after, params.stall_ms),
+                None => Box::pin(deltas),
+            };
 
             Ok(match params.chunks {
                 Some(n) => sse_response(deltas.take(n as usize).chain(stream::iter([
@@ -614,6 +680,23 @@ mod tests {
         assert_eq!(params.interval_ms, 1);
         assert_eq!(params.chunks, None);
         assert_eq!(params.ttft_ms, StreamParams::default().ttft_ms);
+    }
+
+    #[test]
+    fn fault_knobs_default_off_and_read_headers() {
+        let params = StreamParams::from_query(None).with_headers(&hyper::HeaderMap::new());
+        assert_eq!(params.header_delay_ms, 0);
+        assert_eq!(params.stall_after, None);
+        assert_eq!(params.stall_ms, 0);
+
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-header-delay-ms", "5000".parse().unwrap());
+        headers.insert("x-stall-after", "3".parse().unwrap());
+        headers.insert("x-stall-ms", "20000".parse().unwrap());
+        let params = StreamParams::from_query(None).with_headers(&headers);
+        assert_eq!(params.header_delay_ms, 5000);
+        assert_eq!(params.stall_after, Some(3));
+        assert_eq!(params.stall_ms, 20000);
     }
 
     #[test]
