@@ -140,6 +140,24 @@ fn chat_chunk_json(id: &str, model: &str, created: u64, seq: u64) -> String {
     format!("data: {chunk}\n\n")
 }
 
+/// The final `chat.completion.chunk` frame of a bounded stream, the one a real
+/// provider sends before `[DONE]`: an empty delta carrying the finish reason,
+/// so a translating consumer sees a properly terminated turn.
+fn chat_finish_chunk_json(id: &str, model: &str, created: u64) -> String {
+    let chunk = serde_json::json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop",
+        }],
+    });
+    format!("data: {chunk}\n\n")
+}
+
 /// One buffered OpenAI-style `chat.completion`: the same `tok<seq>` payload a
 /// stream would deliver, concatenated, with usage fields a translation layer
 /// can read.
@@ -173,13 +191,13 @@ fn extract_model(body: &[u8]) -> String {
         .unwrap_or_else(|| "echo".to_owned())
 }
 
-/// Whether the request body asks for a stream. Absent or unparseable means
-/// `true`: the endpoint's original behaviour, which a benchmark relies on.
+/// Whether the request body asks for a stream. A missing or unparseable stream field means
+/// `false`: the OpenAI API's documented default for `stream`.
 fn extract_stream(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| value.get("stream")?.as_bool())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 fn unix_secs() -> u64 {
@@ -299,6 +317,8 @@ async fn echo(
                 ));
             }
             let mut seq: u64 = 0;
+            let finish = Bytes::from(chat_finish_chunk_json(&id, &model, created));
+            let done = Bytes::from_static(b"data: [DONE]\n\n");
             let deltas = IntervalStream::new(params.interval()).map(move |_| {
                 let chunk = chat_chunk_json(&id, &model, created, seq);
                 seq += 1;
@@ -306,9 +326,10 @@ async fn echo(
             });
 
             Ok(match params.chunks {
-                Some(n) => sse_response(deltas.take(n as usize).chain(stream::once(async {
-                    Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"data: [DONE]\n\n")))
-                }))),
+                Some(n) => sse_response(deltas.take(n as usize).chain(stream::iter([
+                    Ok::<_, Infallible>(Frame::data(finish)),
+                    Ok::<_, Infallible>(Frame::data(done)),
+                ]))),
                 None => sse_response(deltas),
             })
         }
@@ -596,11 +617,12 @@ mod tests {
     }
 
     #[test]
-    fn extract_stream_reads_body_and_defaults_to_streaming() {
+    fn extract_stream_reads_body_and_defaults_to_buffered() {
         assert!(extract_stream(br#"{"stream":true}"#));
         assert!(!extract_stream(br#"{"stream":false}"#));
-        assert!(extract_stream(b"not json"));
-        assert!(extract_stream(b"{}"));
+        assert!(!extract_stream(b"not json"));
+        assert!(!extract_stream(b"{}"));
+        assert!(!extract_stream(b""));
     }
 
     #[test]
@@ -610,6 +632,14 @@ mod tests {
         assert!(completion.contains(r#""object":"chat.completion""#));
         assert!(completion.contains("tok0 tok1 tok2 "));
         assert!(completion.contains(r#""completion_tokens":3"#));
+    }
+
+    #[test]
+    fn chat_finish_chunk_carries_the_stop_reason() {
+        let frame = chat_finish_chunk_json("chatcmpl-1", "gpt-4o", 0);
+        assert!(frame.starts_with("data: "));
+        assert!(frame.ends_with("\n\n"));
+        assert!(frame.contains(r#""finish_reason":"stop""#));
     }
 
     #[test]
