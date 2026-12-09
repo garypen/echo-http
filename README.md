@@ -67,6 +67,11 @@ The same knobs are also read from request headers - `x-ttft-ms`,
 the request path and so drops the query string. A header wins over the query
 string when both are present.
 
+Two fault knobs exercise a gateway's timeout and stall handling:
+`x-header-delay-ms` holds the response headers back (a model that takes
+minutes to its first byte), and `x-stall-after` + `x-stall-ms` freeze a
+stream mid-flight after that many events, then resume it.
+
 The defaults reproduce the original `/sse` and `/ws` behaviour exactly, so
 existing callers are unaffected. `/v1/chat/completions` reads `model` and
 `stream` from the JSON request body, so a gateway that routes on the body can
