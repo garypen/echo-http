@@ -25,9 +25,12 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::IntervalStream;
 
-/// Per-request knobs for the streaming endpoints, taken from the query string:
-/// `?ttft_ms=<u64>&interval_ms=<u64>&chunks=<u64>` (`chunk_interval_ms` is
-/// accepted as an alias for `interval_ms`).
+/// Per-request knobs for the streaming endpoints, taken from the query string
+/// (`?ttft_ms=<u64>&interval_ms=<u64>&chunks=<u64>`; `chunk_interval_ms` is an
+/// accepted alias for `interval_ms`) and, with the same names prefixed
+/// `x-`-style, from request headers (`x-ttft-ms`, `x-interval-ms`,
+/// `x-chunks`). Headers suit a translating gateway that rewrites the path and
+/// so drops the query; a header wins over the query string.
 ///
 /// The defaults reproduce the original endpoints exactly: no prefill delay,
 /// one event per second, and a stream that runs until the client disconnects.
@@ -71,6 +74,19 @@ impl StreamParams {
                 .unwrap_or(defaults.interval_ms)
                 .max(1),
             chunks: get(&["chunks"]),
+        }
+    }
+
+    /// The same knobs, read from `x-ttft-ms`, `x-interval-ms` and `x-chunks`
+    /// headers; each wins over the query string, and `None` keeps the query's
+    /// value.
+    fn with_headers(self, headers: &hyper::HeaderMap) -> Self {
+        let read =
+            |name: &str| -> Option<u64> { headers.get(name)?.to_str().ok()?.trim().parse().ok() };
+        Self {
+            ttft_ms: read("x-ttft-ms").unwrap_or(self.ttft_ms),
+            interval_ms: read("x-interval-ms").map_or(self.interval_ms, |ms| ms.max(1)),
+            chunks: read("x-chunks").or(self.chunks),
         }
     }
 
@@ -124,6 +140,30 @@ fn chat_chunk_json(id: &str, model: &str, created: u64, seq: u64) -> String {
     format!("data: {chunk}\n\n")
 }
 
+/// One buffered OpenAI-style `chat.completion`: the same `tok<seq>` payload a
+/// stream would deliver, concatenated, with usage fields a translation layer
+/// can read.
+fn chat_completion_json(id: &str, model: &str, created: u64, chunks: u64) -> String {
+    let text: String = (0..chunks).map(|seq| format!("tok{seq} ")).collect();
+    let completion = serde_json::json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": text },
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": chunks,
+            "total_tokens": chunks,
+        },
+    });
+    completion.to_string()
+}
+
 /// Pull `model` out of a request body so a gateway that routes on the body can
 /// be exercised; falls back to `echo` when the body is absent or unparseable.
 fn extract_model(body: &[u8]) -> String {
@@ -131,6 +171,15 @@ fn extract_model(body: &[u8]) -> String {
         .ok()
         .and_then(|value| value.get("model")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| "echo".to_owned())
+}
+
+/// Whether the request body asks for a stream. Absent or unparseable means
+/// `true`: the endpoint's original behaviour, which a benchmark relies on.
+fn extract_stream(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("stream")?.as_bool())
+        .unwrap_or(true)
 }
 
 fn unix_secs() -> u64 {
@@ -213,7 +262,7 @@ async fn echo(
         // indefinitely, but the cadence and count are overridable per request
         // via [`StreamParams`].
         (&Method::GET, "/sse") => {
-            let params = StreamParams::from_query(req.uri().query());
+            let params = StreamParams::from_query(req.uri().query()).with_headers(req.headers());
             let mut seq: u64 = 0;
             let events = IntervalStream::new(params.interval()).map(move |_| {
                 let event = format!("id: {seq}\nevent: message\ndata: {{\"seq\":{seq}}}\n\n");
@@ -227,16 +276,28 @@ async fn echo(
             })
         }
 
-        // OpenAI-compatible chat completions. Reads `model` from the JSON body
-        // (so a gateway that routes on the body can be exercised) and streams
-        // OpenAI-shaped `chat.completion.chunk` frames, terminated by `[DONE]`
-        // when `chunks` bounds the stream. Honours the same knobs as /sse.
+        // OpenAI-compatible chat completions. Reads `model` and `stream` from
+        // the JSON body (so a gateway that routes on the body can be
+        // exercised): `stream: false` answers one buffered `chat.completion`,
+        // the endpoint's default streams `chat.completion.chunk` frames,
+        // terminated by `[DONE]` when `chunks` bounds the stream. Honours the
+        // same knobs as /sse, from the query string or the `x-*` headers.
         (&Method::POST, "/v1/chat/completions") => {
-            let params = StreamParams::from_query(req.uri().query());
+            let params = StreamParams::from_query(req.uri().query()).with_headers(req.headers());
             let body = req.into_body().collect().await?.to_bytes();
             let model = extract_model(&body);
             let id = format!("chatcmpl-{}", unix_nanos());
             let created = unix_secs();
+            if !extract_stream(&body) {
+                let chunks = params.chunks.unwrap_or(1);
+                return Ok(Response::new(
+                    Full::new(Bytes::from(chat_completion_json(
+                        &id, &model, created, chunks,
+                    )))
+                    .map_err(|never| match never {})
+                    .boxed(),
+                ));
+            }
             let mut seq: u64 = 0;
             let deltas = IntervalStream::new(params.interval()).map(move |_| {
                 let chunk = chat_chunk_json(&id, &model, created, seq);
@@ -256,7 +317,7 @@ async fn echo(
         // sends, and separately pushes a server-initiated event (like /sse's),
         // by default once a second, so a caller can exercise both directions.
         (&Method::GET, "/ws") => {
-            let params = StreamParams::from_query(req.uri().query());
+            let params = StreamParams::from_query(req.uri().query()).with_headers(req.headers());
             if !hyper_tungstenite::is_upgrade_request(&req) {
                 let mut resp = Response::new(
                     Full::new(Bytes::from("expected a websocket upgrade request"))
@@ -508,6 +569,47 @@ mod tests {
             StreamParams::from_query(Some("chunks=abc&ttft_ms=-1")).chunks,
             None
         );
+    }
+
+    #[test]
+    fn header_knobs_win_over_the_query_string() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-ttft-ms", "250".parse().unwrap());
+        headers.insert("x-interval-ms", "30".parse().unwrap());
+        headers.insert("x-chunks", "7".parse().unwrap());
+        let params = StreamParams::from_query(Some("ttft_ms=100&interval_ms=20&chunks=5"))
+            .with_headers(&headers);
+        assert_eq!(params.ttft_ms, 250);
+        assert_eq!(params.interval_ms, 30);
+        assert_eq!(params.chunks, Some(7));
+    }
+
+    #[test]
+    fn header_knobs_floor_interval_and_ignore_junk() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-interval-ms", "0".parse().unwrap());
+        headers.insert("x-chunks", "abc".parse().unwrap());
+        let params = StreamParams::from_query(None).with_headers(&headers);
+        assert_eq!(params.interval_ms, 1);
+        assert_eq!(params.chunks, None);
+        assert_eq!(params.ttft_ms, StreamParams::default().ttft_ms);
+    }
+
+    #[test]
+    fn extract_stream_reads_body_and_defaults_to_streaming() {
+        assert!(extract_stream(br#"{"stream":true}"#));
+        assert!(!extract_stream(br#"{"stream":false}"#));
+        assert!(extract_stream(b"not json"));
+        assert!(extract_stream(b"{}"));
+    }
+
+    #[test]
+    fn chat_completion_is_buffered_json_with_usage() {
+        let completion = chat_completion_json("chatcmpl-1", "gpt-4o", 0, 3);
+        assert!(completion.starts_with('{'));
+        assert!(completion.contains(r#""object":"chat.completion""#));
+        assert!(completion.contains("tok0 tok1 tok2 "));
+        assert!(completion.contains(r#""completion_tokens":3"#));
     }
 
     #[test]
